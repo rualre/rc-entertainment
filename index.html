@@ -1,0 +1,1164 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RC Entertainment — IPTV Player</title>
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#dc2626">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="RC Entertainment">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <meta name="claude:search" content="RC Entertainment es una app web IPTV para ver canales en vivo, con historial de reproducción, continuar viendo, favoritos, importación M3U, login, tema oscuro y claro. Reproductor HLS integrado con soporte de múltiples formatos de stream.">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.4.12/hls.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; min-height: 100vh; }
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #555; border-radius: 4px; }
+    video { background: #000; display: block; }
+    input, textarea, button, select { font-family: inherit; }
+    @keyframes spin   { to { transform: rotate(360deg); } }
+    @keyframes fadeUp { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:none; } }
+    .fade-up { animation: fadeUp 0.3s ease; }
+    .card { transition: transform 0.18s, box-shadow 0.18s; cursor: pointer; }
+    .card:hover { transform: translateY(-4px); }
+    .card:hover .overlay { opacity: 1 !important; }
+    .overlay { transition: opacity 0.18s; }
+    input[type=range] { accent-color: #dc2626; }
+    * { transition: background-color 0.2s, border-color 0.2s, color 0.2s; }
+    video, svg, img, .nt { transition: none !important; }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback, useMemo, createContext, useContext } = React;
+
+// URL del proxy: relativa cuando está en la nube, localhost en desarrollo
+const PROXY_BASE = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+  ? 'http://localhost:3000'
+  : window.location.origin;
+
+// ── Themes ─────────────────────────────────────────────────────────────────
+const DARK = {
+  bg:'#0a0a12', bgNav:'#0d0d1e', bgSide:'#0d0d1e', bgCard:'#111124',
+  bgInput:'#0a0a14', bgModal:'#111124', border:'#1a1a30', borderMid:'#252540',
+  text:'#f3f4f6', textSec:'#9ca3af', textMuted:'#4b5563', badge:'#1e1e38',
+  shadow:'rgba(0,0,0,0.6)', accent:'#dc2626', accentHov:'#b91c1c',
+  accentBg:'rgba(220,38,38,0.1)', accentBdr:'rgba(220,38,38,0.28)',
+  authBg:'linear-gradient(135deg,#0a0a12 0%,#1a0808 100%)', authCard:'#111124',
+};
+const LIGHT = {
+  bg:'#f3f4f8', bgNav:'#ffffff', bgSide:'#ffffff', bgCard:'#ffffff',
+  bgInput:'#f1f2f8', bgModal:'#ffffff', border:'#e5e7eb', borderMid:'#d1d5db',
+  text:'#111827', textSec:'#6b7280', textMuted:'#9ca3af', badge:'#f3f4f6',
+  shadow:'rgba(0,0,0,0.1)', accent:'#dc2626', accentHov:'#b91c1c',
+  accentBg:'rgba(220,38,38,0.07)', accentBdr:'rgba(220,38,38,0.22)',
+  authBg:'linear-gradient(135deg,#f8f9fc 0%,#fce7e7 100%)', authCard:'#ffffff',
+};
+const ThemeCtx = createContext({ theme:'dark', T:DARK, toggle:()=>{} });
+const useT = () => useContext(ThemeCtx);
+
+// ── Storage ────────────────────────────────────────────────────────────────
+const NS = 'rce_';
+const ls = {
+  get:(k,d)=>{ try{const v=localStorage.getItem(NS+k); return v!==null?JSON.parse(v):d;}catch{return d;} },
+  set:(k,v)=>{ try{localStorage.setItem(NS+k,JSON.stringify(v));}catch{} },
+};
+
+// ── M3U Parser ─────────────────────────────────────────────────────────────
+function parseM3U(text) {
+  const lines = text.split('\n'); const out=[]; let cur=null, uid=0;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.startsWith('#EXTINF')) {
+      cur = { id:uid++, name:'Canal', group:'Sin grupo', logo:'', url:'' };
+      const m=line.match(/,(.+)$/); if(m) cur.name=m[1].trim();
+      const g=line.match(/group-title="([^"]*)"/); if(g) cur.group=g[1]||'Sin grupo';
+      const l=line.match(/tvg-logo="([^"]*)"/); if(l) cur.logo=l[1];
+    } else if (cur && (line.startsWith('http')||line.startsWith('rtmp')||line.startsWith('rtp'))) {
+      cur.url=line; if(cur.name) out.push(cur); cur=null;
+    }
+  }
+  return out;
+}
+
+// ── Demo channels ──────────────────────────────────────────────────────────
+const DEMO = [
+  {id:'D0',name:'Big Buck Bunny HD',group:'Demo',logo:'',url:'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8'},
+  {id:'D1',name:'Sintel (Test Stream)',group:'Demo',logo:'',url:'https://bitdash-a.akamaihd.net/content/sintel/hls/playlist.m3u8'},
+  {id:'D2',name:'Tears of Steel',group:'Demo',logo:'',url:'https://bitdash-a.akamaihd.net/content/MI201109210084_mpeg-4/m3u8s/f08e80da-bf1d-4e3d-8899-f0f6155f6efa.m3u8'},
+];
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+const PAL=['#dc2626','#2563eb','#059669','#d97706','#7c3aed','#0891b2','#db2777','#65a30d'];
+function colorFor(id){const h=String(id).split('').reduce((a,c)=>a+c.charCodeAt(0),0); return PAL[h%PAL.length];}
+function timeAgo(ts){
+  const s=Math.floor((Date.now()-ts)/1000);
+  if(s<60) return 'Hace un momento';
+  if(s<3600) return `Hace ${Math.floor(s/60)} min`;
+  if(s<86400) return `Hace ${Math.floor(s/3600)}h`;
+  return `Hace ${Math.floor(s/86400)}d`;
+}
+function fmtDur(s){
+  if(!s||s<1) return '';
+  if(s<60) return `${Math.floor(s)}s`;
+  if(s<3600) return `${Math.floor(s/60)}m ${Math.floor(s%60)}s`;
+  return `${Math.floor(s/3600)}h ${Math.floor((s%3600)/60)}m`;
+}
+function copyText(t){ try{navigator.clipboard.writeText(t);}catch{} }
+
+// ── Icons ──────────────────────────────────────────────────────────────────
+const ICONS={
+  play:   <path d="M5 3l14 9-14 9V3z" fill="currentColor"/>,
+  pause:  <><rect x="6" y="4" width="4" height="16" fill="currentColor"/><rect x="14" y="4" width="4" height="16" fill="currentColor"/></>,
+  tv:     <><rect x="2" y="7" width="20" height="15" rx="2"/><path d="M17 2l-5 5-5-5"/></>,
+  heart:  <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>,
+  heartF: <path fill="currentColor" stroke="none" d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>,
+  search: <><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></>,
+  upload: <><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17,8 12,3 7,8"/><line x1="12" y1="3" x2="12" y2="15"/></>,
+  menu:   <><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></>,
+  close:  <><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></>,
+  logout: <><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16,17 21,12 16,7"/><line x1="21" y1="12" x2="9" y2="12"/></>,
+  back:   <><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12,19 5,12 12,5"/></>,
+  vol:    <><polygon points="11,5 6,9 2,9 2,15 6,15 11,19"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></>,
+  voloff: <><polygon points="11,5 6,9 2,9 2,15 6,15 11,19"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></>,
+  expand: <><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></>,
+  compress:<><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></>,
+  moon:   <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/>,
+  sun:    <><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></>,
+  clock:  <><circle cx="12" cy="12" r="10"/><polyline points="12,6 12,12 16,14"/></>,
+  trash:  <><polyline points="3,6 5,6 21,6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></>,
+  copy:   <><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></>,
+  link:   <><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></>,
+  refresh:<><polyline points="23,4 23,10 17,10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></>,
+  star:   <polygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26"/>,
+  gear:   <><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></>,
+  shield: <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>,
+  wifi:   <><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></>,
+};
+function Ic({n,s=20,c=''}) {
+  return (
+    <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+      style={{display:'block',flexShrink:0}} className={`nt ${c}`}>
+      {ICONS[n]}
+    </svg>
+  );
+}
+
+// ── RC Logo ────────────────────────────────────────────────────────────────
+function RCLogo({size='sm'}) {
+  const sc = size==='lg' ? 1 : 0.52;
+  return (
+    <svg viewBox="0 0 90 68" width={Math.round(90*sc)} height={Math.round(68*sc)} style={{display:'block',flexShrink:0}} className="nt">
+      <defs>
+        <linearGradient id="rg" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#6b7280"/><stop offset="55%" stopColor="#c8b89a"/><stop offset="100%" stopColor="#9ca3af"/>
+        </linearGradient>
+        <linearGradient id="cg" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#ef4444"/><stop offset="100%" stopColor="#991b1b"/>
+        </linearGradient>
+      </defs>
+      <text x="2" y="60" fontSize="66" fontWeight="900" fill="url(#rg)" fontFamily="'Segoe UI',Arial Black,sans-serif" letterSpacing="-4">R</text>
+      <text x="32" y="60" fontSize="66" fontWeight="900" fill="url(#cg)" fontFamily="'Segoe UI',Arial Black,sans-serif" letterSpacing="-4">C</text>
+    </svg>
+  );
+}
+
+// ── Theme toggle ───────────────────────────────────────────────────────────
+function ThemeToggle() {
+  const {theme,T,toggle}=useT();
+  return (
+    <button onClick={toggle} title={theme==='dark'?'Modo claro':'Modo oscuro'}
+      style={{display:'flex',alignItems:'center',gap:6,background:T.accentBg,border:`1px solid ${T.accentBdr}`,borderRadius:9,padding:'6px 12px',color:T.accent,cursor:'pointer',fontSize:12,fontWeight:700}}>
+      <Ic n={theme==='dark'?'sun':'moon'} s={14}/>
+      {theme==='dark'?'Claro':'Oscuro'}
+    </button>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// AUTH SCREEN
+// ══════════════════════════════════════════════════════════════════════════════
+function AuthScreen({onAuth}) {
+  const {T,theme}=useT();
+  const [mode,setMode]=useState('login');
+  const [name,setName]=useState('');
+  const [email,setEmail]=useState('');
+  const [pass,setPass]=useState('');
+  const [err,setErr]=useState('');
+  const [loading,setLoading]=useState(false);
+
+  const submit = e => {
+    e.preventDefault(); setErr(''); setLoading(true);
+    setTimeout(()=>{
+      const users=ls.get('users',[]);
+      if(mode==='register'){
+        if(!name.trim()) return fin('Escribe tu nombre');
+        if(!email.includes('@')) return fin('Email inválido');
+        if(pass.length<6) return fin('Mínimo 6 caracteres');
+        if(users.find(u=>u.email===email)) return fin('El email ya está registrado');
+        const u={id:Date.now(),name:name.trim(),email,pass};
+        ls.set('users',[...users,u]); ls.set('session',u); onAuth(u);
+      } else {
+        const u=users.find(x=>x.email===email&&x.pass===pass);
+        if(!u) return fin('Email o contraseña incorrectos');
+        ls.set('session',u); onAuth(u);
+      }
+    },350);
+  };
+  const fin = msg => { setErr(msg); setLoading(false); };
+  const inp = {width:'100%',background:T.bgInput,border:`1px solid ${T.borderMid}`,borderRadius:10,padding:'13px 16px',color:T.text,fontSize:15,outline:'none'};
+
+  return (
+    <div style={{minHeight:'100vh',background:T.authBg,display:'flex',alignItems:'center',justifyContent:'center',padding:20,position:'relative'}}>
+      <div style={{position:'absolute',top:20,right:20}}><ThemeToggle/></div>
+      <div style={{width:'100%',maxWidth:420}}>
+        <div style={{textAlign:'center',marginBottom:32}}>
+          <div style={{display:'flex',alignItems:'center',justifyContent:'center',gap:10,marginBottom:12}}>
+            <RCLogo size="lg"/>
+          </div>
+          <div style={{fontSize:22,fontWeight:900,letterSpacing:-0.5}}>
+            <span style={{color:'#dc2626'}}>RC</span><span style={{color:T.text}}>ENTERTAINMENT</span>
+          </div>
+          <div style={{fontSize:12,color:T.textMuted,marginTop:4,letterSpacing:2,textTransform:'uppercase'}}>Tu plataforma IPTV</div>
+        </div>
+
+        <div style={{background:T.authCard,borderRadius:20,padding:'34px 30px',border:`1px solid ${T.border}`,boxShadow:`0 24px 80px ${T.shadow}`}}>
+          <h2 style={{fontSize:20,fontWeight:700,marginBottom:24,color:T.text}}>{mode==='login'?'Iniciar sesión':'Crear cuenta'}</h2>
+          <form onSubmit={submit} style={{display:'flex',flexDirection:'column',gap:14}}>
+            {mode==='register'&&(
+              <div>
+                <label style={{display:'block',fontSize:11,color:T.textMuted,marginBottom:5,fontWeight:700,letterSpacing:0.8}}>NOMBRE</label>
+                <input id="an" type="text" placeholder="Tu nombre" value={name} onChange={e=>setName(e.target.value)} style={inp}/>
+              </div>
+            )}
+            <div>
+              <label style={{display:'block',fontSize:11,color:T.textMuted,marginBottom:5,fontWeight:700,letterSpacing:0.8}}>EMAIL</label>
+              <input id="ae" type="email" placeholder="tu@email.com" value={email} onChange={e=>setEmail(e.target.value)} style={inp}/>
+            </div>
+            <div>
+              <label style={{display:'block',fontSize:11,color:T.textMuted,marginBottom:5,fontWeight:700,letterSpacing:0.8}}>CONTRASEÑA</label>
+              <input id="ap" type="password" placeholder="Mínimo 6 caracteres" value={pass} onChange={e=>setPass(e.target.value)} style={inp}/>
+            </div>
+            {err&&<div style={{background:theme==='dark'?'#450a0a':'#fef2f2',border:'1px solid #dc2626',borderRadius:8,padding:'10px 14px',color:'#dc2626',fontSize:13}}>{err}</div>}
+            <button type="submit" disabled={loading}
+              style={{background:'linear-gradient(135deg,#dc2626,#991b1b)',border:'none',borderRadius:11,padding:'14px',color:'#fff',fontSize:15,fontWeight:700,cursor:loading?'wait':'pointer',marginTop:4,opacity:loading?0.8:1,display:'flex',alignItems:'center',justifyContent:'center',gap:8}}>
+              {loading&&<div style={{width:15,height:15,border:'2px solid rgba(255,255,255,0.3)',borderTopColor:'#fff',borderRadius:'50%',animation:'spin 0.7s linear infinite'}}/>}
+              {mode==='login'?'Iniciar sesión':'Crear cuenta'}
+            </button>
+          </form>
+          <p style={{textAlign:'center',marginTop:20,color:T.textSec,fontSize:14}}>
+            {mode==='login'?'¿No tienes cuenta? ':'¿Ya tienes cuenta? '}
+            <button onClick={()=>{setMode(m=>m==='login'?'register':'login');setErr('');}}
+              style={{background:'none',border:'none',color:T.accent,cursor:'pointer',fontWeight:700,fontSize:14}}>
+              {mode==='login'?'Regístrate gratis':'Inicia sesión'}
+            </button>
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// VIDEO PLAYER — con tracking de historial
+// ══════════════════════════════════════════════════════════════════════════════
+function VideoPlayer({channel, onClose, onWatched}) {
+  const videoRef = useRef(null);
+  const hlsRef = useRef(null);
+  const containerRef = useRef(null);
+  const hideTimer = useRef(null);
+  const startTime = useRef(Date.now());
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [showCtrl, setShowCtrl] = useState(true);
+  const [isFS, setIsFS] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [uaStrategy, setUaStrategy] = useState('browser');
+
+  // Cache de estrategias exitosas por URL
+  const strategyCache = useRef({});
+  const tryingRef = useRef(false);
+  const [tryingStrategy, setTryingStrategy] = useState('');
+  const [tryAttempt, setTryAttempt] = useState(0);
+  const [retryKey, setRetryKey] = useState(0);
+
+  const saveToHistory = useCallback(() => {
+    const dur = Math.floor((Date.now() - startTime.current) / 1000);
+    if (dur < 3) return;
+    onWatched({ ...channel, watchedAt: startTime.current, duration: dur });
+  }, [channel, onWatched]);
+
+  useEffect(() => {
+    if (!channel || !videoRef.current) return;
+    const v = videoRef.current;
+    setLoading(true); setError(''); setIsPlaying(false);
+    startTime.current = Date.now();
+    if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
+
+    const url = channel.url;
+    const isHLS = /\.m3u8/i.test(url) || (!url.match(/\.(mp4|webm|ogg|mkv|avi)$/i) && url.includes('http'));
+    tryingRef.current = true;
+
+    if (isDemoUrl(url)) {
+      if (Hls.isSupported()) tryHls(v, url, 'browser');
+      else { v.src=url; v.load(); v.play().then(()=>{setIsPlaying(true);setLoading(false);}).catch(()=>setError('no_signal')); }
+      return;
+    }
+
+    // Orden de estrategias a probar automáticamente
+    const ALL_UA = ['browser','vlc','kodi','tv','mobile','mpegts'];
+    // Si hay una estrategia cacheada para esta URL, ponla primero
+    const cached = ls.get('ua_cache', {})[url];
+    const order = cached ? [cached, ...ALL_UA.filter(x=>x!==cached)] : ALL_UA;
+
+    let attemptIdx = 0;
+
+    const tryNext = () => {
+      if (!tryingRef.current) return;
+      if (attemptIdx >= order.length) {
+        // Todas fallaron — último intento con video nativo directo
+        setTryingStrategy('directo');
+        v.src = url; v.load();
+        v.play()
+          .then(()=>{ setIsPlaying(true); setLoading(false); setTryingStrategy(''); })
+          .catch(()=>{ setError('no_signal'); setLoading(false); setTryingStrategy(''); });
+        return;
+      }
+      const ua = order[attemptIdx++];
+      const label = STRATEGIES.find(s=>s.key===ua)?.label || ua;
+      setTryingStrategy(label);
+      setTryAttempt(attemptIdx);
+      setUaStrategy(ua);
+
+      if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
+      const OrigLoader = Hls.DefaultConfig.loader;
+      const uaKey = ua;
+      class PL extends OrigLoader {
+        load(ctx, cfg, cb) {
+          if (ctx.url && !isDemoUrl(ctx.url) && !ctx.url.includes('localhost'))
+            ctx.url = `${PROXY_BASE}/proxy?url=${encodeURIComponent(ctx.url)}&ua=${uaKey}`;
+          super.load(ctx, cfg, cb);
+        }
+      }
+      const hls = new Hls({ loader: PL, enableWorker: false, maxBufferLength: 30 });
+      hlsRef.current = hls;
+      const pUrl = `${PROXY_BASE}/proxy?url=${encodeURIComponent(url)}&ua=${ua}`;
+      hls.loadSource(pUrl); hls.attachMedia(v);
+      hls.on(Hls.Events.MANIFEST_PARSED, ()=>{
+        v.play().then(()=>{
+          // ¡Éxito! Guardar estrategia ganadora en cache
+          const cache = ls.get('ua_cache', {}); cache[url]=ua; ls.set('ua_cache',cache);
+          setIsPlaying(true); setLoading(false); setTryingStrategy('');
+          tryingRef.current = false;
+        }).catch(()=>{ hls.destroy(); tryNext(); });
+      });
+      hls.on(Hls.Events.ERROR, (_,d)=>{
+        if(d.fatal){ hls.destroy(); tryNext(); }
+      });
+    };
+
+    tryNext();
+
+    return () => {
+      saveToHistory();
+      if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
+      v.src = '';
+    };
+  }, [channel, retryKey]);
+
+  const STRATEGIES = [
+    { key:'browser', label:'Navegador', icon:'🌐' },
+    { key:'vlc',     label:'VLC',       icon:'🎬' },
+    { key:'kodi',    label:'Kodi',      icon:'📺' },
+    { key:'tv',      label:'Smart TV',  icon:'📡' },
+    { key:'mobile',  label:'Mobile',    icon:'📱' },
+    { key:'mpegts',  label:'Apple TV',  icon:'🍎' },
+  ];
+
+  const isDemoUrl = url => url.includes('localhost') || url.includes('mux.dev') || url.includes('bitdash');
+
+  const proxyUrl = (url, ua='browser') => {
+    if (!url || isDemoUrl(url)) return url;
+    return `${PROXY_BASE}/proxy?url=${encodeURIComponent(url)}&ua=${ua}`;
+  };
+
+  useEffect(()=>{ const f=()=>setIsFS(!!document.fullscreenElement); document.addEventListener('fullscreenchange',f); return()=>document.removeEventListener('fullscreenchange',f); },[]);
+
+  const resetHide = () => { setShowCtrl(true); clearTimeout(hideTimer.current); hideTimer.current=setTimeout(()=>setShowCtrl(false),3000); };
+  const togglePlay = () => { const v=videoRef.current; if(!v) return; if(v.paused){v.play();setIsPlaying(true);}else{v.pause();setIsPlaying(false);} };
+  const toggleMute = () => { const v=videoRef.current; if(!v) return; v.muted=!v.muted; setIsMuted(v.muted); };
+  const changeVol = e => { const val=parseFloat(e.target.value); if(videoRef.current) videoRef.current.volume=val; setVolume(val); setIsMuted(val===0); };
+  const toggleFS = () => { if(!document.fullscreenElement) containerRef.current?.requestFullscreen(); else document.exitFullscreen(); };
+  const handleClose = () => { saveToHistory(); onClose(); };
+  const handleCopy = () => { copyText(channel.url); setCopied(true); setTimeout(()=>setCopied(false),2000); };
+
+  const btn = {background:'rgba(0,0,0,0.5)',backdropFilter:'blur(6px)',border:'none',borderRadius:8,padding:9,color:'#fff',cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center'};
+  const ctrlVis = {opacity:showCtrl?1:0,transition:'opacity 0.3s',pointerEvents:showCtrl?'auto':'none'};
+
+  return (
+    <div ref={containerRef} onMouseMove={resetHide} onClick={resetHide}
+      style={{position:'fixed',inset:0,background:'#000',zIndex:1000,display:'flex',flexDirection:'column'}}>
+
+      {/* Top bar */}
+      <div style={{...ctrlVis,position:'absolute',top:0,left:0,right:0,background:'linear-gradient(to bottom,rgba(0,0,0,0.85),transparent)',padding:'16px 20px',display:'flex',alignItems:'center',gap:12,zIndex:10}}>
+        <button onClick={handleClose} style={btn}><Ic n="back" s={18}/></button>
+        <div style={{flex:1}}>
+          <div style={{fontWeight:700,fontSize:17,color:'#fff'}}>{channel.name}</div>
+          <div style={{color:'rgba(255,255,255,0.55)',fontSize:12,marginTop:1}}>{channel.group}</div>
+        </div>
+        <div style={{background:'rgba(220,38,38,0.25)',border:'1px solid #dc2626',borderRadius:6,padding:'3px 10px',fontSize:11,fontWeight:800,color:'#fca5a5',letterSpacing:1}}>● EN VIVO</div>
+      </div>
+
+      <video ref={videoRef} style={{width:'100%',height:'100%',objectFit:'contain'}} onClick={togglePlay} playsInline/>
+
+      {/* Loading */}
+      {loading&&!error&&(
+        <div style={{position:'absolute',inset:0,display:'flex',alignItems:'center',justifyContent:'center',flexDirection:'column',gap:14,background:'rgba(0,0,0,0.5)'}}>
+          <div style={{width:52,height:52,border:'3px solid rgba(220,38,38,0.25)',borderTopColor:'#dc2626',borderRadius:'50%',animation:'spin 0.8s linear infinite'}}/>
+          <p style={{color:'rgba(255,255,255,0.6)',fontSize:14}}>
+            {tryingStrategy ? `Probando ${tryingStrategy} (${tryAttempt} de ${STRATEGIES.length})...` : 'Cargando canal...'}
+          </p>
+        </div>
+      )}
+
+      {/* Error */}
+      {error&&(
+        <div style={{position:'absolute',inset:0,display:'flex',alignItems:'center',justifyContent:'center',flexDirection:'column',gap:16,background:'rgba(0,0,0,0.88)',padding:24,textAlign:'center',overflowY:'auto'}}>
+          <div style={{fontSize:44}}>📡</div>
+          <div style={{fontWeight:700,fontSize:17,color:'#fff'}}>Canal no disponible</div>
+          <div style={{background:'rgba(220,38,38,0.1)',border:'1px solid rgba(220,38,38,0.35)',borderRadius:12,padding:'14px 20px',color:'#fca5a5',maxWidth:380,fontSize:13,lineHeight:1.7,textAlign:'left'}}>
+            El canal no pudo cargarse con la estrategia <strong style={{color:'#fff'}}>{STRATEGIES.find(s=>s.key===uaStrategy)?.label}</strong>.<br/>
+            Prueba otra estrategia — cada una usa un User-Agent diferente que algunos servidores aceptan o rechazan.
+          </div>
+
+          {/* Estrategias de reintento */}
+          <div style={{width:'100%',maxWidth:420}}>
+            <div style={{fontSize:11,color:'rgba(255,255,255,0.4)',letterSpacing:1,marginBottom:10,textTransform:'uppercase'}}>Reintentar con otra estrategia</div>
+            <div style={{display:'grid',gridTemplateColumns:'repeat(3,1fr)',gap:8}}>
+              {STRATEGIES.map(s=>(
+                <button key={s.key} onClick={()=>{
+                    setError(''); setLoading(true);
+                    // Forzar esta estrategia específica guardándola como cache y recargando
+                    const cache = ls.get('ua_cache', {}); cache[channel.url]=s.key; ls.set('ua_cache',cache);
+                    setUaStrategy(s.key); setRetryKey(k=>k+1);
+                  }}
+                  style={{...btn, flexDirection:'column',gap:4,padding:'10px 6px',
+                    background: uaStrategy===s.key ? 'rgba(220,38,38,0.3)' : 'rgba(255,255,255,0.08)',
+                    border: `1px solid ${uaStrategy===s.key?'#dc2626':'rgba(255,255,255,0.1)'}`,
+                    fontSize:12,fontWeight:600}}>
+                  <span style={{fontSize:20}}>{s.icon}</span>
+                  {s.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{display:'flex',gap:10,flexWrap:'wrap',justifyContent:'center',marginTop:4}}>
+            <button onClick={handleClose} style={{...btn,padding:'9px 18px',fontSize:13}}>← Volver</button>
+            <button onClick={handleCopy} style={{...btn,padding:'9px 18px',fontSize:13,background:'rgba(255,255,255,0.1)',display:'flex',gap:6}}>
+              <Ic n="copy" s={14}/>{copied?'¡Copiado!':'Copiar URL'}
+            </button>
+            <a href={channel.url} target="_blank" rel="noopener noreferrer"
+              style={{...btn,padding:'9px 18px',fontSize:13,background:'rgba(255,255,255,0.1)',textDecoration:'none',display:'flex',gap:6}}>
+              <Ic n="link" s={14}/>Abrir URL
+            </a>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom controls */}
+      {!error&&(
+        <div style={{...ctrlVis,position:'absolute',bottom:0,left:0,right:0,background:'linear-gradient(to top,rgba(0,0,0,0.85),transparent)',padding:'20px',zIndex:10}}>
+          <div style={{display:'flex',alignItems:'center',gap:12}}>
+            <button onClick={togglePlay} style={{...btn,width:46,height:46,borderRadius:'50%'}}><Ic n={isPlaying?'pause':'play'} s={20}/></button>
+            <button onClick={toggleMute} style={btn}><Ic n={isMuted?'voloff':'vol'} s={18}/></button>
+            <input type="range" min="0" max="1" step="0.05" value={isMuted?0:volume} onChange={changeVol} style={{width:80}}/>
+            <div style={{flex:1}}/>
+            <button onClick={handleCopy} style={{...btn,gap:5,fontSize:12,padding:'7px 12px'}} title="Copiar URL del stream">
+              <Ic n="copy" s={13}/> {copied?'✓':'URL'}
+            </button>
+            <button onClick={toggleFS} style={btn}><Ic n={isFS?'compress':'expand'} s={18}/></button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// CHANNEL CARD
+// ══════════════════════════════════════════════════════════════════════════════
+function ChannelCard({ch,onPlay,isFav,onToggleFav,badge=null}) {
+  const {T}=useT();
+  const color=colorFor(ch.id);
+  const initials=ch.name.replace(/[^a-zA-Z0-9 ]/g,'').split(' ').map(w=>w[0]||'').join('').slice(0,2).toUpperCase()||'📺';
+  const [logoFailed,setLogoFailed]=useState(false);
+
+  return (
+    <div className="card" style={{background:T.bgCard,borderRadius:14,overflow:'hidden',border:`1px solid ${T.border}`,boxShadow:`0 2px 8px ${T.shadow}`}}>
+      <div onClick={()=>onPlay(ch)} style={{height:122,background:`${color}18`,position:'relative',display:'flex',alignItems:'center',justifyContent:'center',overflow:'hidden'}}>
+        {ch.logo&&!logoFailed ? (
+          <img src={ch.logo} alt="" style={{maxHeight:72,maxWidth:'75%',objectFit:'contain'}} onError={()=>setLogoFailed(true)}/>
+        ) : (
+          <div style={{width:56,height:56,background:color,borderRadius:12,display:'flex',alignItems:'center',justifyContent:'center',fontSize:19,fontWeight:800,color:'#fff',boxShadow:`0 4px 20px ${color}60`}}>{initials}</div>
+        )}
+        <div style={{position:'absolute',bottom:0,left:0,right:0,height:36,background:`linear-gradient(to top,${T.bgCard},transparent)`}}/>
+        <div className="overlay" style={{position:'absolute',inset:0,background:'rgba(0,0,0,0.5)',display:'flex',alignItems:'center',justifyContent:'center',opacity:0}}>
+          <div style={{background:'rgba(220,38,38,0.9)',borderRadius:'50%',width:48,height:48,display:'flex',alignItems:'center',justifyContent:'center',boxShadow:'0 0 28px rgba(220,38,38,0.5)'}}><Ic n="play" s={20}/></div>
+        </div>
+        <div style={{position:'absolute',top:8,left:8,background:'rgba(220,38,38,0.85)',backdropFilter:'blur(4px)',borderRadius:5,padding:'2px 7px',fontSize:9,fontWeight:800,letterSpacing:1,color:'#fff'}}>● LIVE</div>
+        {badge&&<div style={{position:'absolute',top:8,right:8,background:'rgba(0,0,0,0.6)',backdropFilter:'blur(4px)',borderRadius:5,padding:'2px 7px',fontSize:10,color:'rgba(255,255,255,0.8)'}}>{badge}</div>}
+      </div>
+      <div style={{padding:'10px 13px',display:'flex',alignItems:'center',gap:8}} onClick={()=>onPlay(ch)}>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{fontWeight:600,fontSize:13,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis',color:T.text}}>{ch.name}</div>
+          <div style={{color:T.textSec,fontSize:11,marginTop:2}}>{ch.group}</div>
+        </div>
+        {onToggleFav&&(
+          <button onClick={e=>{e.stopPropagation();onToggleFav(ch);}}
+            style={{background:'none',border:'none',cursor:'pointer',color:isFav?'#dc2626':T.textMuted,display:'flex',padding:4,flexShrink:0}}>
+            <Ic n={isFav?'heartF':'heart'} s={16}/>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── History Card (compact horizontal) ─────────────────────────────────────
+function HistoryCard({entry,onPlay}) {
+  const {T}=useT();
+  const color=colorFor(entry.id);
+  const initials=entry.name.replace(/[^a-zA-Z0-9 ]/g,'').split(' ').map(w=>w[0]||'').join('').slice(0,2).toUpperCase()||'📺';
+  const [logoFailed,setLogoFailed]=useState(false);
+
+  return (
+    <div className="card" onClick={()=>onPlay(entry)}
+      style={{background:T.bgCard,borderRadius:12,overflow:'hidden',border:`1px solid ${T.border}`,display:'flex',alignItems:'center',gap:12,padding:10,minWidth:220,maxWidth:260,flexShrink:0}}>
+      <div style={{width:52,height:52,background:`${color}20`,borderRadius:10,display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0,position:'relative',overflow:'hidden'}}>
+        {entry.logo&&!logoFailed?(
+          <img src={entry.logo} alt="" style={{width:'100%',height:'100%',objectFit:'contain'}} onError={()=>setLogoFailed(true)}/>
+        ):(
+          <div style={{width:52,height:52,background:color,borderRadius:10,display:'flex',alignItems:'center',justifyContent:'center',fontSize:16,fontWeight:800,color:'#fff'}}>{initials}</div>
+        )}
+      </div>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontWeight:600,fontSize:13,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis',color:T.text}}>{entry.name}</div>
+        <div style={{color:T.textSec,fontSize:11,marginTop:2}}>{entry.group}</div>
+        <div style={{display:'flex',alignItems:'center',gap:4,marginTop:3,color:T.textMuted,fontSize:10}}>
+          <Ic n="clock" s={10}/>
+          {timeAgo(entry.watchedAt)}
+          {entry.duration>3&&<span style={{marginLeft:4,color:T.accentBdr}}>• {fmtDur(entry.duration)}</span>}
+        </div>
+      </div>
+      <div style={{flexShrink:0,color:'#dc2626'}}><Ic n="play" s={18}/></div>
+    </div>
+  );
+}
+
+// ── Horizontal scroll row ──────────────────────────────────────────────────
+function HScrollRow({title,icon,children,onClear=null}) {
+  const {T}=useT();
+  return (
+    <div style={{marginBottom:28}}>
+      <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:12}}>
+        <div style={{display:'flex',alignItems:'center',gap:8}}>
+          <Ic n={icon} s={18} c="nt"/>
+          <span style={{fontWeight:700,fontSize:16,color:T.text}}>{title}</span>
+        </div>
+        {onClear&&(
+          <button onClick={onClear} style={{background:'none',border:'none',color:T.textMuted,cursor:'pointer',fontSize:12,display:'flex',alignItems:'center',gap:5}}>
+            <Ic n="trash" s={13}/> Limpiar
+          </button>
+        )}
+      </div>
+      <div style={{display:'flex',gap:12,overflowX:'auto',paddingBottom:6}}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// IMPORT MODAL
+// ══════════════════════════════════════════════════════════════════════════════
+function ImportModal({onImport,onClose,currentCount}) {
+  const {T,theme}=useT();
+  const [text,setText]=useState('');
+  const [status,setStatus]=useState(null);
+  const [loading,setLoading]=useState(false);
+  const fileRef=useRef(null);
+
+  const doImport=useCallback(content=>{
+    setLoading(true);
+    setTimeout(()=>{
+      const chs=parseM3U(content);
+      if(!chs.length){setStatus({ok:false,msg:'No se encontraron canales válidos.'});setLoading(false);return;}
+      onImport(chs);
+      setStatus({ok:true,msg:`✅ ${chs.length.toLocaleString()} canales importados correctamente`});
+      setLoading(false);
+      setTimeout(onClose,1800);
+    },100);
+  },[onImport,onClose]);
+
+  const handleFile=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=ev=>doImport(ev.target.result);r.readAsText(f,'utf-8');};
+  const inp={width:'100%',background:T.bgInput,border:`1px solid ${T.borderMid}`,borderRadius:10,padding:'11px 14px',color:T.text,fontSize:13,outline:'none',fontFamily:'monospace',resize:'vertical',minHeight:120};
+
+  return (
+    <div style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.65)',zIndex:800,display:'flex',alignItems:'center',justifyContent:'center',padding:16,backdropFilter:'blur(4px)'}}
+      onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div style={{background:T.bgModal,borderRadius:20,padding:28,width:'100%',maxWidth:500,border:`1px solid ${T.border}`,maxHeight:'92vh',overflowY:'auto',boxShadow:`0 32px 80px ${T.shadow}`}}>
+        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:22}}>
+          <div>
+            <h2 style={{fontSize:19,fontWeight:700,color:T.text}}>Importar lista M3U</h2>
+            {currentCount>0&&<p style={{color:T.textSec,fontSize:13,marginTop:3}}>{currentCount.toLocaleString()} canales actuales</p>}
+          </div>
+          <button onClick={onClose} style={{background:T.bgInput,border:`1px solid ${T.border}`,borderRadius:8,padding:7,color:T.textSec,cursor:'pointer',display:'flex'}}><Ic n="close" s={18}/></button>
+        </div>
+        <div onClick={()=>fileRef.current?.click()}
+          style={{border:`2px dashed ${T.borderMid}`,borderRadius:14,padding:'24px 20px',textAlign:'center',cursor:'pointer',marginBottom:16}}
+          onMouseEnter={e=>{e.currentTarget.style.borderColor='#dc2626';e.currentTarget.style.background='rgba(220,38,38,0.05)';}}
+          onMouseLeave={e=>{e.currentTarget.style.borderColor=T.borderMid;e.currentTarget.style.background='';}}>
+          <div style={{color:'#dc2626',display:'flex',justifyContent:'center',marginBottom:9}}><Ic n="upload" s={32}/></div>
+          <div style={{color:'#dc2626',fontWeight:600,marginBottom:3}}>Subir archivo .m3u / .m3u8</div>
+          <div style={{color:T.textMuted,fontSize:13}}>Haz clic para seleccionar</div>
+          <input ref={fileRef} type="file" accept=".m3u,.m3u8,.txt" onChange={handleFile} style={{display:'none'}}/>
+        </div>
+        <div style={{display:'flex',alignItems:'center',gap:12,marginBottom:16}}>
+          <div style={{flex:1,height:1,background:T.border}}/>
+          <span style={{color:T.textMuted,fontSize:13}}>o pega el contenido aquí</span>
+          <div style={{flex:1,height:1,background:T.border}}/>
+        </div>
+        <textarea value={text} onChange={e=>setText(e.target.value)} placeholder={"#EXTM3U\n#EXTINF:-1 group-title=\"Colombia\",Canal Ejemplo\nhttp://stream.example.com/live.m3u8"} style={inp}/>
+        {status&&<div style={{marginTop:11,padding:'10px 14px',borderRadius:9,background:status.ok?(theme==='dark'?'#052e16':'#f0fdf4'):(theme==='dark'?'#450a0a':'#fef2f2'),border:`1px solid ${status.ok?'#166534':'#dc2626'}`,color:status.ok?'#4ade80':'#dc2626',fontSize:13}}>{status.msg}</div>}
+        <div style={{display:'flex',gap:10,marginTop:16}}>
+          <button onClick={onClose} style={{flex:1,background:T.bgInput,border:`1px solid ${T.border}`,borderRadius:10,padding:'12px',color:T.textSec,cursor:'pointer',fontSize:14}}>Cancelar</button>
+          <button onClick={()=>text.trim()&&doImport(text)} disabled={!text.trim()||loading}
+            style={{flex:1.5,background:text.trim()?'linear-gradient(135deg,#dc2626,#991b1b)':T.bgInput,border:'none',borderRadius:10,padding:'12px',color:'#fff',cursor:text.trim()?'pointer':'not-allowed',fontSize:14,fontWeight:700,display:'flex',alignItems:'center',justifyContent:'center',gap:8}}>
+            {loading&&<div style={{width:14,height:14,border:'2px solid rgba(255,255,255,0.3)',borderTopColor:'#fff',borderRadius:'50%',animation:'spin 0.7s linear infinite'}}/>}
+            Importar canales
+          </button>
+        </div>
+        <div style={{marginTop:16,background:T.bgInput,borderRadius:10,padding:'12px 15px',fontSize:12,color:T.textMuted,lineHeight:1.7,border:`1px solid ${T.border}`}}>
+          <strong style={{color:'#dc2626'}}>💡 Tip:</strong> Para que los streams funcionen, abre el archivo <code style={{color:'#dc2626'}}>index.html</code> directamente en tu navegador (doble clic), no desde el artifact de Claude.
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// PROXY SETTINGS MODAL
+// ══════════════════════════════════════════════════════════════════════════════
+function ProxySettings({onClose}) {
+  const {T,theme}=useT();
+  const [extProxy,setExtProxy]=useState('');
+  const [timeout,setTimeout2]=useState(20);
+  const [status,setStatus]=useState(null);
+  const [loading,setLoading]=useState(false);
+  const [serverOk,setServerOk]=useState(null);
+
+  // Cargar config actual del servidor
+  useEffect(()=>{
+    fetch(`${PROXY_BASE}/config`)
+      .then(r=>r.json())
+      .then(c=>{ setExtProxy(c.ext_proxy||''); setTimeout2(c.timeout||20); setServerOk(true); })
+      .catch(()=>setServerOk(false));
+  },[]);
+
+  const save = async () => {
+    setLoading(true); setStatus(null);
+    try {
+      const r = await fetch(`${PROXY_BASE}/config`,{
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ext_proxy: extProxy.trim(), timeout: parseInt(timeout)||20})
+      });
+      const d = await r.json();
+      if(d.ok) setStatus({ok:true, msg:'✅ Configuración guardada correctamente'});
+      else      setStatus({ok:false, msg:'❌ Error al guardar'});
+    } catch {
+      setStatus({ok:false, msg:'❌ No se pudo conectar al servidor local. ¿Está corriendo server.py?'});
+    }
+    setLoading(false);
+  };
+
+  const inp = {width:'100%',background:T.bgInput,border:`1px solid ${T.borderMid}`,borderRadius:9,padding:'11px 14px',color:T.text,fontSize:14,outline:'none'};
+
+  return (
+    <div style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.65)',zIndex:900,display:'flex',alignItems:'center',justifyContent:'center',padding:16,backdropFilter:'blur(4px)'}}
+      onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div style={{background:T.bgModal,borderRadius:20,padding:28,width:'100%',maxWidth:480,border:`1px solid ${T.border}`,boxShadow:`0 32px 80px ${T.shadow}`}}>
+
+        {/* Header */}
+        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:22}}>
+          <div style={{display:'flex',alignItems:'center',gap:10}}>
+            <div style={{background:T.accentBg,border:`1px solid ${T.accentBdr}`,borderRadius:9,padding:8,display:'flex'}}><Ic n="gear" s={18}/></div>
+            <div>
+              <h2 style={{fontSize:18,fontWeight:700,color:T.text}}>Configuración de Proxy</h2>
+              <p style={{fontSize:12,color:T.textMuted,marginTop:2}}>Para canales que no cargan normalmente</p>
+            </div>
+          </div>
+          <button onClick={onClose} style={{background:T.bgInput,border:`1px solid ${T.border}`,borderRadius:8,padding:7,color:T.textSec,cursor:'pointer',display:'flex'}}><Ic n="close" s={18}/></button>
+        </div>
+
+        {/* Estado del servidor */}
+        <div style={{background: serverOk===false ? (theme==='dark'?'#450a0a':'#fef2f2') : T.accentBg, border:`1px solid ${serverOk===false?'#dc2626':T.accentBdr}`, borderRadius:10, padding:'10px 14px', marginBottom:20, display:'flex', alignItems:'center', gap:8, fontSize:13}}>
+          <span style={{fontSize:18}}>{serverOk===null?'⏳':serverOk?'✅':'❌'}</span>
+          <span style={{color: serverOk===false?'#dc2626':T.textSec}}>
+            {serverOk===null ? 'Verificando servidor...' : serverOk ? 'Servidor local activo en localhost:3000' : 'Servidor no detectado — ejecuta python server.py'}
+          </span>
+        </div>
+
+        {/* Proxy externo */}
+        <div style={{marginBottom:16}}>
+          <label style={{display:'block',fontSize:11,color:T.textMuted,marginBottom:6,fontWeight:700,letterSpacing:0.8}}>PROXY EXTERNO (HTTP/SOCKS)</label>
+          <input value={extProxy} onChange={e=>setExtProxy(e.target.value)} placeholder="http://127.0.0.1:8080  o  socks5://127.0.0.1:1080" style={inp}/>
+          <p style={{fontSize:11,color:T.textMuted,marginTop:5,lineHeight:1.6}}>
+            Deja vacío para conexión directa. Escribe la URL de tu VPN/proxy local.<br/>
+            Ejemplos: <code style={{color:T.accent}}>http://127.0.0.1:8080</code> · <code style={{color:T.accent}}>socks5://127.0.0.1:1080</code>
+          </p>
+        </div>
+
+        {/* Timeout */}
+        <div style={{marginBottom:20}}>
+          <label style={{display:'block',fontSize:11,color:T.textMuted,marginBottom:6,fontWeight:700,letterSpacing:0.8}}>TIEMPO DE ESPERA (segundos)</label>
+          <input type="number" min="5" max="60" value={timeout} onChange={e=>setTimeout2(e.target.value)} style={{...inp,width:120}}/>
+        </div>
+
+        {/* Estrategias info */}
+        <div style={{background:T.bgInput,borderRadius:12,padding:'14px 16px',marginBottom:20,border:`1px solid ${T.border}`}}>
+          <div style={{fontSize:12,fontWeight:700,color:T.textSec,marginBottom:10,letterSpacing:0.5}}>ESTRATEGIAS DISPONIBLES (en el reproductor)</div>
+          <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:6}}>
+            {[
+              {icon:'🌐',label:'Navegador',desc:'Chrome/Windows'},
+              {icon:'🎬',label:'VLC',desc:'VLC Media Player 3.x'},
+              {icon:'📺',label:'Kodi',desc:'Kodi 20 Nexus'},
+              {icon:'📡',label:'Smart TV',desc:'Samsung Tizen 6.0'},
+              {icon:'📱',label:'Mobile',desc:'Android Chrome'},
+              {icon:'🍎',label:'Apple TV',desc:'AppleCoreMedia'},
+            ].map(s=>(
+              <div key={s.label} style={{display:'flex',alignItems:'center',gap:8,padding:'6px 10px',background:T.bgCard,borderRadius:8,border:`1px solid ${T.border}`}}>
+                <span style={{fontSize:16}}>{s.icon}</span>
+                <div>
+                  <div style={{fontSize:12,fontWeight:600,color:T.text}}>{s.label}</div>
+                  <div style={{fontSize:10,color:T.textMuted}}>{s.desc}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+          <p style={{fontSize:11,color:T.textMuted,marginTop:10,lineHeight:1.6}}>
+            Cuando un canal falla, el reproductor muestra botones para reintentar con cada estrategia. Algunos servidores solo responden a VLC o Smart TV.
+          </p>
+        </div>
+
+        {status&&<div style={{marginBottom:14,padding:'10px 14px',borderRadius:9,background:status.ok?(theme==='dark'?'#052e16':'#f0fdf4'):(theme==='dark'?'#450a0a':'#fef2f2'),border:`1px solid ${status.ok?'#166534':'#dc2626'}`,color:status.ok?'#4ade80':'#dc2626',fontSize:13}}>{status.msg}</div>}
+
+        <div style={{display:'flex',gap:10}}>
+          <button onClick={onClose} style={{flex:1,background:T.bgInput,border:`1px solid ${T.border}`,borderRadius:10,padding:'12px',color:T.textSec,cursor:'pointer',fontSize:14}}>Cancelar</button>
+          <button onClick={save} disabled={loading||serverOk===false}
+            style={{flex:1.5,background:serverOk?'linear-gradient(135deg,#dc2626,#991b1b)':T.bgInput,border:'none',borderRadius:10,padding:'12px',color:'#fff',cursor:(serverOk&&!loading)?'pointer':'not-allowed',fontSize:14,fontWeight:700,display:'flex',alignItems:'center',justifyContent:'center',gap:8}}>
+            {loading&&<div style={{width:14,height:14,border:'2px solid rgba(255,255,255,0.3)',borderTopColor:'#fff',borderRadius:'50%',animation:'spin 0.7s linear infinite'}}/>}
+            <Ic n="gear" s={15}/> Guardar configuración
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// MAIN APP
+// ══════════════════════════════════════════════════════════════════════════════
+function MainApp({user,onLogout}) {
+  const {T}=useT();
+  const [channels,setChannels]=useState(()=>{
+    // Prioridad: caché gisonzoa (timestamp) > canales importados manualmente > DEMO
+    try {
+      const cached = JSON.parse(localStorage.getItem('rce_pl_cache')||'null');
+      if (cached?.chs?.length > 0) return cached.chs;
+    } catch(e){}
+    return ls.get('channels',null)||DEMO;
+  });
+  const [favorites,setFavorites]=useState(()=>ls.get('favorites',[]));
+  const [history,setHistory]=useState(()=>ls.get('history',[])); // [{...channel, watchedAt, duration}]
+  const [playing,setPlaying]=useState(null);
+  const [search,setSearch]=useState('');
+  const [group,setGroup]=useState('all');
+  const [view,setView]=useState('home'); // home | favorites | history
+  const [showImport,setShowImport]=useState(false);
+  const [showProxy,setShowProxy]=useState(false);
+  const [sidebarOpen,setSidebarOpen]=useState(true);
+  const [loadingPl,setLoadingPl]=useState(false);
+  const [loadingPlMsg,setLoadingPlMsg]=useState('');
+
+  // ── Paginación para scroll infinito ──────────────────────────────────────
+  const PAGE_SIZE = 60;
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const loaderRef = useRef(null);
+
+  // Resetear paginación cuando cambian filtros
+  useEffect(()=>{ setVisibleCount(PAGE_SIZE); }, [search, group, view]);
+
+  // IntersectionObserver: cargar más al llegar al final
+  useEffect(()=>{
+    const el = loaderRef.current; if(!el) return;
+    const obs = new IntersectionObserver(entries=>{
+      if(entries[0].isIntersecting) setVisibleCount(n=>n+PAGE_SIZE);
+    }, {threshold:0.1});
+    obs.observe(el);
+    return ()=>obs.disconnect();
+  }, [loaderRef.current]);
+
+  // ── Auto-cargar playlist de gisonzoa ─────────────────────────────────────
+  const GISONZOA_URL = 'https://raw.githubusercontent.com/gisonzoa/gisonzoa.github.io/master1/index.m3u';
+  const CACHE_KEY = 'rce_pl_cache';
+  const CACHE_TTL = 24 * 60 * 60 * 1000; // 24 horas
+
+  const loadGisonzoa = (force=false) => {
+    // Verificar caché
+    if (!force) {
+      const cached = ls.get(CACHE_KEY, null);
+      if (cached && cached.ts && (Date.now() - cached.ts) < CACHE_TTL && cached.chs?.length > 0) {
+        setChannels(cached.chs);
+        setLoadingPlMsg(`✅ ${cached.chs.length.toLocaleString()} canales (caché)`);
+        setTimeout(()=>setLoadingPl(false), 1500);
+        return;
+      }
+    }
+    setLoadingPl(true);
+    setLoadingPlMsg('Descargando lista...');
+    const fetchDirect = () => fetch(GISONZOA_URL).then(r=>{ if(!r.ok) throw new Error('http'); return r.text(); });
+    const fetchProxy  = () => fetch(`${PROXY_BASE}/proxy?url=${encodeURIComponent(GISONZOA_URL)}&ua=browser`).then(r=>r.text());
+    fetchDirect()
+      .catch(()=>{ setLoadingPlMsg('Usando proxy...'); return fetchProxy(); })
+      .then(text=>{
+        setLoadingPlMsg('Procesando canales...');
+        setTimeout(()=>{
+          const chs = parseM3U(text);
+          if(chs.length){
+            setChannels(chs);
+            // Guardar en caché (sin usar ls.set para evitar cuota de localStorage con 11k items)
+            try { localStorage.setItem(CACHE_KEY, JSON.stringify({ts:Date.now(), chs})); } catch(e){}
+            setLoadingPlMsg(`✅ ${chs.length.toLocaleString()} canales cargados`);
+            setTimeout(()=>setLoadingPl(false), 1800);
+          } else {
+            setLoadingPlMsg('❌ No se pudieron leer los canales');
+            setTimeout(()=>setLoadingPl(false), 3000);
+          }
+        }, 50);
+      })
+      .catch(()=>{ setLoadingPlMsg('❌ Sin conexión'); setTimeout(()=>setLoadingPl(false),3000); });
+  };
+
+  useEffect(()=>{
+    const saved = ls.get('channels', null);
+    if (saved && saved.length > 0 && !saved.every(c=>String(c.id).startsWith('D'))) return;
+    loadGisonzoa();
+  },[]);
+
+  const groups=useMemo(()=>[...new Set(channels.map(c=>c.group))].sort(),[channels]);
+  const isDemo=channels.length<=DEMO.length&&channels.every(c=>String(c.id).startsWith('D'));
+
+  const filtered=useMemo(()=>{
+    let list=view==='favorites'?channels.filter(c=>favorites.includes(c.id))
+            :view==='history'?[]
+            :channels;
+    if(group!=='all') list=list.filter(c=>c.group===group);
+    const q=search.trim().toLowerCase();
+    if(q) list=list.filter(c=>c.name.toLowerCase().includes(q)||c.group.toLowerCase().includes(q));
+    return list;
+  },[channels,favorites,group,search,view]);
+
+  // Recently watched (deduplicated, latest first)
+  const recentlyWatched=useMemo(()=>{
+    const seen=new Set();
+    return history.filter(e=>{ if(seen.has(e.id)) return false; seen.add(e.id); return true; }).slice(0,12);
+  },[history]);
+
+  // "Continue watching" = channels watched for <5 min (didn't finish)
+  const continueWatching=useMemo(()=>recentlyWatched.filter(e=>e.duration&&e.duration<300).slice(0,8),[recentlyWatched]);
+
+  const handleWatched=useCallback(entry=>{
+    setHistory(h=>{
+      const next=[entry,...h.filter(e=>e.id!==entry.id)].slice(0,50);
+      ls.set('history',next); return next;
+    });
+  },[]);
+
+  const clearHistory=()=>{setHistory([]); ls.set('history',[]);};
+  const toggleFav=ch=>setFavorites(f=>{const n=f.includes(ch.id)?f.filter(x=>x!==ch.id):[...f,ch.id];ls.set('favorites',n);return n;});
+  const handleImport=chs=>{
+    setChannels(chs);ls.set('channels',chs);
+    // Limpiar caché gisonzoa al importar lista propia
+    try { localStorage.removeItem('rce_pl_cache'); } catch(e){}
+    setGroup('all');setView('home');
+  };
+  const resetChannels=()=>{setChannels(DEMO);ls.set('channels',null);setGroup('all');setFavorites([]);ls.set('favorites',[]);};
+
+  const sbBtn=(active)=>({width:'100%',display:'flex',alignItems:'center',gap:9,padding:'9px 11px',background:active?T.accentBg:'transparent',border:`1px solid ${active?T.accentBdr:'transparent'}`,borderRadius:9,color:active?T.accent:T.textSec,cursor:'pointer',fontSize:13.5,marginBottom:2,textAlign:'left'});
+  const grpBtn=(active)=>({width:'100%',display:'flex',alignItems:'center',justifyContent:'space-between',padding:'7px 11px',background:active?T.accentBg:'transparent',border:`1px solid ${active?T.accentBdr:'transparent'}`,borderRadius:8,color:active?T.accent:T.textSec,cursor:'pointer',fontSize:12.5,marginBottom:1,textAlign:'left'});
+
+  return (
+    <div style={{display:'flex',flexDirection:'column',height:'100vh',background:T.bg,overflow:'hidden'}}>
+
+      {/* ── NAVBAR ── */}
+      <header style={{height:58,background:T.bgNav,borderBottom:`1px solid ${T.border}`,display:'flex',alignItems:'center',paddingInline:14,gap:10,flexShrink:0,zIndex:200,boxShadow:`0 1px 8px ${T.shadow}`}}>
+        <button onClick={()=>setSidebarOpen(o=>!o)} style={{background:'transparent',border:'none',color:T.textSec,cursor:'pointer',borderRadius:8,padding:7,display:'flex'}}><Ic n="menu" s={20}/></button>
+        <div style={{display:'flex',alignItems:'center',gap:8}}>
+          <RCLogo size="sm"/>
+          <span style={{fontSize:15,fontWeight:900,letterSpacing:-0.3}}>
+            <span style={{color:'#dc2626'}}>RC</span><span style={{color:T.text}}>ENTERTAINMENT</span>
+          </span>
+        </div>
+        <div style={{flex:1,maxWidth:380,margin:'0 8px',position:'relative'}}>
+          <span style={{position:'absolute',left:11,top:'50%',transform:'translateY(-50%)',color:T.textMuted,display:'flex',pointerEvents:'none'}}><Ic n="search" s={15}/></span>
+          <input id="ns" type="text" placeholder="Buscar canales o grupos..." value={search} onChange={e=>setSearch(e.target.value)}
+            style={{width:'100%',background:T.bgInput,border:`1px solid ${T.borderMid}`,borderRadius:9,padding:'8px 12px 8px 34px',color:T.text,fontSize:13.5,outline:'none'}}/>
+        </div>
+        <div style={{flex:1}}/>
+        <button onClick={()=>{ setChannels(DEMO); loadGisonzoa(true); }}
+          title="Recargar lista gisonzoa"
+          style={{display:'flex',alignItems:'center',gap:6,background:T.accentBg,border:`1px solid ${T.accentBdr}`,borderRadius:9,padding:'7px 12px',color:T.accent,cursor:'pointer',fontSize:13,fontWeight:600}}>
+          <Ic n="wifi" s={15}/>
+        </button>
+        <button onClick={()=>setShowImport(true)} style={{display:'flex',alignItems:'center',gap:6,background:T.accentBg,border:`1px solid ${T.accentBdr}`,borderRadius:9,padding:'7px 14px',color:T.accent,cursor:'pointer',fontSize:13,fontWeight:600}}>
+          <Ic n="upload" s={15}/> Importar M3U
+        </button>
+        <ThemeToggle/>
+        <button onClick={()=>setShowProxy(true)} title="Configurar proxy"
+          style={{display:'flex',alignItems:'center',gap:6,background:T.accentBg,border:`1px solid ${T.accentBdr}`,borderRadius:9,padding:'7px 12px',color:T.accent,cursor:'pointer',fontSize:13,fontWeight:600}}>
+          <Ic n="gear" s={15}/> Proxy
+        </button>
+        <div style={{display:'flex',alignItems:'center',gap:8,marginLeft:4}}>
+          <div style={{width:33,height:33,background:'linear-gradient(135deg,#dc2626,#991b1b)',borderRadius:'50%',display:'flex',alignItems:'center',justifyContent:'center',fontWeight:800,fontSize:14,color:'#fff',flexShrink:0}}>
+            {user.name[0].toUpperCase()}
+          </div>
+          <span style={{color:T.textSec,fontSize:13,maxWidth:80,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{user.name}</span>
+          <button onClick={onLogout} style={{background:'transparent',border:'none',color:T.textMuted,cursor:'pointer',borderRadius:8,padding:6,display:'flex'}} title="Cerrar sesión"><Ic n="logout" s={17}/></button>
+        </div>
+      </header>
+
+      {/* Banner carga automática playlist */}
+      {loadingPl&&(
+        <div style={{background:loadingPlMsg.startsWith('✅')?'#052e16':loadingPlMsg.startsWith('❌')?'#450a0a':'rgba(220,38,38,0.12)',borderBottom:'1px solid rgba(220,38,38,0.3)',padding:'10px 20px',display:'flex',alignItems:'center',gap:12,fontSize:13,color:loadingPlMsg.startsWith('✅')?'#4ade80':loadingPlMsg.startsWith('❌')?'#f87171':'#fca5a5'}}>
+          {!loadingPlMsg.startsWith('✅')&&!loadingPlMsg.startsWith('❌')&&(
+            <div style={{width:14,height:14,border:'2px solid rgba(220,38,38,0.3)',borderTopColor:'#dc2626',borderRadius:'50%',animation:'spin 0.8s linear infinite',flexShrink:0}}/>
+          )}
+          <span>{loadingPlMsg||'Cargando lista de canales...'}</span>
+        </div>
+      )}
+      <div style={{display:'flex',flex:1,overflow:'hidden'}}>
+        {/* ── SIDEBAR ── */}
+        <div style={{width:sidebarOpen?230:0,overflow:'hidden',transition:'width 0.25s ease',flexShrink:0}}>
+          <aside style={{width:230,height:'100%',background:T.bgSide,borderRight:`1px solid ${T.border}`,display:'flex',flexDirection:'column',overflowY:'auto',overflowX:'hidden'}}>
+            <div style={{padding:'16px 10px 8px'}}>
+              <div style={{fontSize:10,fontWeight:700,color:T.textMuted,letterSpacing:1.5,padding:'0 8px',marginBottom:8}}>MENÚ</div>
+              {[
+                {key:'home',n:'tv',label:'Todos los canales',count:channels.length},
+                {key:'favorites',n:'heartF',label:'Favoritos',count:favorites.length},
+                {key:'history',n:'clock',label:'Historial',count:history.length},
+              ].map(it=>(
+                <button key={it.key} onClick={()=>{setView(it.key);setGroup('all');}} style={sbBtn(view===it.key)}>
+                  <Ic n={it.n} s={16}/>
+                  <span style={{flex:1}}>{it.label}</span>
+                  {it.count>0&&<span style={{fontSize:11,background:T.badge,borderRadius:5,padding:'1px 6px',color:T.textMuted}}>{it.count}</span>}
+                </button>
+              ))}
+            </div>
+            <div style={{padding:'4px 10px',flex:1}}>
+              <div style={{fontSize:10,fontWeight:700,color:T.textMuted,letterSpacing:1.5,padding:'0 8px',marginBottom:8,marginTop:8}}>GRUPOS / PAÍSES</div>
+              <button onClick={()=>setGroup('all')} style={grpBtn(group==='all')}>
+                <span>🌍 Todos</span>
+                <span style={{fontSize:11,background:T.badge,borderRadius:5,padding:'1px 6px',color:T.textMuted}}>{channels.length}</span>
+              </button>
+              {groups.map(g=>(
+                <button key={g} onClick={()=>{setGroup(g);setView('home');}} style={grpBtn(group===g)}>
+                  <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',flex:1}}>{g}</span>
+                  <span style={{fontSize:10,background:T.badge,borderRadius:4,padding:'1px 5px',flexShrink:0,marginLeft:6,color:T.textMuted}}>{channels.filter(c=>c.group===g).length}</span>
+                </button>
+              ))}
+            </div>
+            {!isDemo&&(
+              <div style={{padding:'12px 10px',borderTop:`1px solid ${T.border}`}}>
+                <button onClick={resetChannels} style={{width:'100%',display:'flex',alignItems:'center',gap:8,padding:'8px 11px',background:'transparent',border:`1px solid ${T.border}`,borderRadius:8,color:T.textSec,cursor:'pointer',fontSize:12}}>
+                  <Ic n="trash" s={14}/> Limpiar canales
+                </button>
+              </div>
+            )}
+          </aside>
+        </div>
+
+        {/* ── MAIN CONTENT ── */}
+        <main style={{flex:1,overflowY:'auto',padding:24,background:T.bg}}>
+
+          {/* ── HISTORY VIEW ── */}
+          {view==='history'&&(
+            <div className="fade-up">
+              <div style={{marginBottom:22,display:'flex',alignItems:'center',justifyContent:'space-between'}}>
+                <div>
+                  <h1 style={{fontSize:21,fontWeight:800,color:T.text}}>🕐 Historial de reproducción</h1>
+                  <p style={{color:T.textMuted,marginTop:4,fontSize:13}}>{history.length} reproducciones guardadas</p>
+                </div>
+                {history.length>0&&<button onClick={clearHistory} style={{display:'flex',alignItems:'center',gap:6,background:T.accentBg,border:`1px solid ${T.accentBdr}`,borderRadius:9,padding:'8px 14px',color:T.accent,cursor:'pointer',fontSize:13,fontWeight:600}}>
+                  <Ic n="trash" s={14}/> Limpiar todo
+                </button>}
+              </div>
+              {history.length===0?(
+                <div style={{textAlign:'center',padding:'60px 20px',color:T.textMuted}}>
+                  <div style={{fontSize:50,marginBottom:14}}>🕐</div>
+                  <p style={{fontSize:16,color:T.textSec}}>Sin historial aún</p>
+                  <p style={{fontSize:13,marginTop:6}}>Los canales que reproduzcas aparecerán aquí</p>
+                </div>
+              ):(
+                <div style={{display:'flex',flexDirection:'column',gap:10}}>
+                  {history.map((entry,i)=>(
+                    <div key={i} onClick={()=>setPlaying(entry)}
+                      style={{background:T.bgCard,border:`1px solid ${T.border}`,borderRadius:12,padding:'13px 16px',display:'flex',alignItems:'center',gap:14,cursor:'pointer',transition:'background 0.15s'}}
+                      onMouseEnter={e=>e.currentTarget.style.background=T.accentBg}
+                      onMouseLeave={e=>e.currentTarget.style.background=T.bgCard}>
+                      <div style={{width:44,height:44,background:`${colorFor(entry.id)}22`,borderRadius:10,display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>
+                        <span style={{fontSize:16,fontWeight:800,color:colorFor(entry.id)}}>
+                          {entry.name.replace(/[^a-zA-Z0-9 ]/g,'').split(' ').map(w=>w[0]||'').join('').slice(0,2).toUpperCase()||'📺'}
+                        </span>
+                      </div>
+                      <div style={{flex:1,minWidth:0}}>
+                        <div style={{fontWeight:600,fontSize:14,color:T.text,whiteSpace:'nowrap',overflow:'hidden',textOverflow:'ellipsis'}}>{entry.name}</div>
+                        <div style={{color:T.textSec,fontSize:12,marginTop:2}}>{entry.group}</div>
+                        <div style={{display:'flex',alignItems:'center',gap:8,marginTop:3}}>
+                          <span style={{color:T.textMuted,fontSize:11,display:'flex',alignItems:'center',gap:3}}><Ic n="clock" s={10}/>{timeAgo(entry.watchedAt)}</span>
+                          {entry.duration>3&&<span style={{color:T.textMuted,fontSize:11}}>• visto {fmtDur(entry.duration)}</span>}
+                        </div>
+                      </div>
+                      <div style={{color:T.accent,flexShrink:0}}><Ic n="play" s={18}/></div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ── HOME / FAVORITES VIEW ── */}
+          {view!=='history'&&(
+            <>
+              {/* Page header */}
+              <div style={{marginBottom:20}}>
+                <h1 style={{fontSize:21,fontWeight:800,color:T.text}}>
+                  {view==='favorites'?'❤️ Mis Favoritos':group==='all'?'📺 Todos los canales':`📡 ${group}`}
+                </h1>
+                <p style={{color:T.textMuted,marginTop:4,fontSize:13}}>
+                  {filtered.length.toLocaleString()} canal{filtered.length!==1?'es':''}{search?` para "${search}"`: ''}
+                </p>
+              </div>
+
+              {/* Continuar viendo */}
+              {view==='home'&&!search&&group==='all'&&continueWatching.length>0&&(
+                <HScrollRow title="Continuar viendo" icon="play" onClear={clearHistory}>
+                  {continueWatching.map((e,i)=>(
+                    <HistoryCard key={i} entry={e} onPlay={setPlaying}/>
+                  ))}
+                </HScrollRow>
+              )}
+
+              {/* Visto recientemente */}
+              {view==='home'&&!search&&group==='all'&&recentlyWatched.length>0&&(
+                <HScrollRow title="Visto recientemente" icon="clock">
+                  {recentlyWatched.slice(0,10).map((e,i)=>(
+                    <HistoryCard key={i} entry={e} onPlay={setPlaying}/>
+                  ))}
+                </HScrollRow>
+              )}
+
+              {/* Demo banner */}
+              {isDemo&&view==='home'&&!search&&(
+                <div style={{background:T.accentBg,border:`1px solid ${T.accentBdr}`,borderRadius:16,padding:'18px 22px',display:'flex',alignItems:'center',gap:16,marginBottom:24,flexWrap:'wrap'}}>
+                  <div style={{fontSize:34}}>📡</div>
+                  <div style={{flex:1}}>
+                    <div style={{fontWeight:700,fontSize:14,marginBottom:3,color:T.text}}>Modo demo — 3 streams de prueba</div>
+                    <div style={{color:T.textSec,fontSize:13}}>Importa <strong style={{color:T.accent}}>iptv-espanol.m3u</strong> para ver cientos de canales de Argentina, México y España.</div>
+                  </div>
+                  <button onClick={()=>setShowImport(true)} style={{background:'linear-gradient(135deg,#dc2626,#991b1b)',border:'none',borderRadius:10,padding:'10px 20px',color:'#fff',cursor:'pointer',fontWeight:700,fontSize:14,whiteSpace:'nowrap'}}>
+                    Importar ahora
+                  </button>
+                </div>
+              )}
+
+              {/* Grid */}
+              {filtered.length===0?(
+                <div style={{textAlign:'center',padding:'70px 20px',color:T.textMuted}}>
+                  <div style={{fontSize:50,marginBottom:14}}>{view==='favorites'?'💔':'🔍'}</div>
+                  <p style={{fontSize:16,color:T.textSec}}>{view==='favorites'?'Aún no tienes favoritos':'No se encontraron canales'}</p>
+                  <p style={{fontSize:13,marginTop:6}}>{view==='favorites'?'Agrega canales desde la cuadrícula tocando el ❤️':'Prueba con otro término'}</p>
+                </div>
+              ):(
+                <>
+                  <div style={{color:T.textMuted,fontSize:12,marginBottom:10}}>
+                    {filtered.length.toLocaleString()} canales
+                    {visibleCount < filtered.length && ` · mostrando ${Math.min(visibleCount,filtered.length).toLocaleString()}`}
+                  </div>
+                  <div className="fade-up" style={{display:'grid',gridTemplateColumns:'repeat(auto-fill, minmax(190px, 1fr))',gap:14}}>
+                    {filtered.slice(0, visibleCount).map(ch=>(
+                      <ChannelCard key={ch.id} ch={ch} onPlay={setPlaying} isFav={favorites.includes(ch.id)} onToggleFav={toggleFav}/>
+                    ))}
+                  </div>
+                  {/* Sentinel scroll infinito */}
+                  {visibleCount < filtered.length && (
+                    <div ref={loaderRef} style={{textAlign:'center',padding:'24px',color:T.textMuted,fontSize:13}}>
+                      <div style={{width:22,height:22,border:`2px solid ${T.border}`,borderTopColor:'#dc2626',borderRadius:'50%',animation:'spin 0.8s linear infinite',margin:'0 auto 8px'}}/>
+                      Cargando más canales...
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {/* Footer */}
+          <div style={{marginTop:40,paddingTop:20,borderTop:`1px solid ${T.border}`,display:'flex',alignItems:'center',justifyContent:'center',gap:8}}>
+            <RCLogo size="sm"/>
+            <span style={{color:T.textMuted,fontSize:12}}>© RC Entertainment — Todos los derechos reservados</span>
+          </div>
+        </main>
+      </div>
+
+      {playing&&<VideoPlayer channel={playing} onClose={()=>setPlaying(null)} onWatched={handleWatched}/>}
+      {showImport&&<ImportModal onImport={handleImport} onClose={()=>setShowImport(false)} currentCount={channels.length}/>}
+      {showProxy&&<ProxySettings onClose={()=>setShowProxy(false)}/>}
+    </div>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ROOT
+// ══════════════════════════════════════════════════════════════════════════════
+function App() {
+  const [themeMode,setThemeMode]=useState(()=>ls.get('theme','dark'));
+  const [user,setUser]=useState(()=>ls.get('session',null));
+  const toggle=useCallback(()=>setThemeMode(m=>{const n=m==='dark'?'light':'dark';ls.set('theme',n);return n;}),[]);
+  const T=themeMode==='dark'?DARK:LIGHT;
+  useEffect(()=>{ document.body.style.background=T.bg; document.body.style.color=T.text; },[T]);
+  return (
+    <ThemeCtx.Provider value={{theme:themeMode,T,toggle}}>
+      {user
+        ?<MainApp user={user} onLogout={()=>{ls.set('session',null);setUser(null);}}/>
+        :<AuthScreen onAuth={u=>{ls.set('session',u);setUser(u);}}/>
+      }
+    </ThemeCtx.Provider>
+  );
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
